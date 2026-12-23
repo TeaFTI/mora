@@ -1,0 +1,430 @@
+---
+title: Geo Mora
+---
+
+erDiagram
+
+    %% Geo Mora - Entity Blueprint v3 (target state)
+    %% Stance: target-state blueprint, not a mirror of current code.
+    %% - Identity: Better Auth tables, deliberately uncoupled from
+    %%   domain entities (no FK relations; matched implicitly by
+    %%   username/email).
+    %% - Business <-> Finance boundary is one-way: property links to
+    %%   finance only through the optional transaction.contract_id
+    %%   reference; the journal never depends on property internals.
+    %% - journal is the sole ledger; account_transaction and
+    %%   account_transaction_role are removed. Every account's history
+    %%   is derived from its journal lines.
+    %% Identity
+    %% Managed entirely by Better Auth (better-auth).
+    %% No foreign-key relation to domain entities.
+    betterauth_user ||--o{ betterauth_session : has
+    betterauth_user ||--o{ betterauth_account : has
+    betterauth_user:::identity {
+        uuid id PK
+        text name
+        text email
+        boolean email_verified
+        text username
+        text display_username
+        text image
+        timestamptz created_at
+        timestamptz updated_at
+    }
+
+    betterauth_session:::identity {
+        uuid id PK
+        text token
+        timestamptz expires_at
+        uuid user_id FK
+        text ip_address
+        text user_agent
+        timestamptz created_at
+        timestamptz updated_at
+    }
+
+    betterauth_account:::identity {
+        uuid id PK
+        text account_id
+        text provider_id
+        uuid user_id FK
+        text access_token
+        text refresh_token
+        text id_token
+        timestamptz access_token_expires_at
+        timestamptz refresh_token_expires_at
+        text scope
+        text password
+        timestamptz created_at
+        timestamptz updated_at
+    }
+
+    betterauth_verification:::identity {
+        uuid id PK
+        text identifier
+        text value
+        timestamptz expires_at
+        timestamptz created_at
+        timestamptz updated_at
+    }
+    %% General
+    %% User
+    %% The user of the system
+    %% Credentials are managed by Better Auth (see Identity section)
+    user ||--o| profile : has
+    user ||--o{ user_account : has
+    user ||--o{ user_contract : own
+    user:::general {
+        uuid id PK
+        uuid profile_id FK
+        text username
+    }
+
+    %% User Account
+    user_account {
+        uuid user_id PK,FK
+        uuid account_id PK,FK
+    }
+
+    %% Contact
+    contact ||--|| profile : has
+    contact {
+        uuid id PK
+        uuid profile_id FK
+        text company
+    }
+
+    %% Profile
+    profile:::general {
+        uuid id PK
+        text prefix
+        text first_name
+        text middle_name
+        text last_name
+        text suffix
+        text phonetic_first_name
+        text phonetic_middle_name
+        text phonetic_last_name
+        text nickname
+    }
+
+    %% Email
+    email:::general {
+        uuid id PK
+        text email
+    }
+
+    profile ||--o{ profile_email : has
+    email ||--o{ profile_email : is
+    profile_email:::general {
+        uuid profile_id PK,FK
+        uuid email_id PK,FK
+    }
+
+    %% Telephone Number
+    telephone_number:::general {
+        uuid id PK
+        text country_code
+        text number
+    }
+
+    profile ||--o{ profile_telephone_number : has
+    telephone_number ||--o{ profile_telephone_number : is
+    profile_telephone_number:::general {
+        uuid profile_id PK,FK
+        uuid telephone_number_id PK,FK
+    }
+
+    %% Address
+    address }|--|| city : has
+    address {
+        uuid id PK
+        uuid city_id FK
+        text street
+        text premise
+        text postal_code
+    }
+
+    profile ||--o| profile_address : has
+    address ||--o| profile_address : is
+    profile_address {
+        uuid profile_id PK,FK
+        uuid address_id PK,FK
+    }
+
+    %% City
+    city }|--|| division : has
+    city {
+        uuid id PK
+        uuid division_id FK
+        text name
+        text display_name
+    }
+
+    %% Division
+    division }|--|| country : has
+    division {
+        uuid id PK
+        uuid country_id FK
+        text name
+        text display_name
+        text iso_3166_2
+    }
+
+    %% Country
+    country ||--|{ country_currency : use
+    country {
+        uuid id PK
+        text name
+        text display_name
+        text official_state_name
+        text iso_3166_1_alpha_2
+        text iso_3166_1_alpha_3
+        text iso_3166_1_numeric
+    }
+    %% Business
+    %% Boundary: Business entities link to Finance only through the
+    %% optional transaction.contract_id reference.
+    %% Tenancy is a contract party role, not a standalone entity.
+
+    %% Contract
+    contract ||--o{ user_contract : execute
+    contract ||--o{ contract_party : involve
+    contract ||--|{ contract_item: cover
+    contract:::business {
+        uuid id PK
+        uuid contract_status_id FK
+        text name
+        text display_name
+        timestampz activate_date
+        timestampz start_date
+        timestampz end_date
+    }
+
+    %% Contract Item
+    contract_item |o--o{ contract_item : contain
+    contract_item ||--|| property : lease
+    contract_item:::business {
+        uuid id PK
+        uuid parent_id FK
+        uuid contract_id FK
+        %% Relate To `property.id`
+        uuid product_id FK
+        text name
+        text display_name
+        text description
+        timestampz start_date
+        timestampz end_date
+    }
+
+    %% Contract Party
+    %% Replaces the former `tenant` entity
+    contact ||--o{ contract_party : is
+    contract_party:::business {
+        uuid contract_id PK,FK
+        uuid contact_id PK,FK
+        enum role "[owner | landlord | tenant | guarantor | agent]"
+    }
+
+    %% Contract Status
+    contract_status ||--o{ contract : categorize
+    contract_status:::business {
+        uuid id PK
+        text name
+        text display_name
+        text description
+    }
+
+    %% User Contract
+    user_contract {
+        uuid user_id PK,FK
+        uuid contract_id PK,FK
+    }
+
+    %% Property
+    %% US-specific reference fields (PLSS section/township/range,
+    %% taxing districts, parcel numbers) are optional attributes
+    property ||--|| address : has
+    property ||--o{ property_party : owned
+    property:::business {
+        uuid id PK
+        text key UK "(Dual PK in code; cleanup deferred)"
+        uuid address_id FK
+        text parcel_number_local
+        text parcel_number_state
+        text parcel_number_property_id
+        text taxing_district_code
+        text taxing_district_description
+        smallint section
+        smallint township
+        smallint range
+        text subdivision_name
+        smallint subdivision_section
+        smallint deeded_acres
+        text political_township
+        smallint lot_number
+        text state_tax_district
+        text lot
+        text block
+    }
+
+    %% Property Party
+    contact ||--o{ property_party : owns
+    property_party:::business {
+        uuid property_id PK,FK
+        uuid contact_id PK,FK
+        enum ownership_type "[sole | joint]"
+        numeric ownership_percent "(0-100)"
+    }
+    %% Finance
+    %% journal is the sole ledger.
+    %% Every account's history is derived from its journal lines.
+    %% Deferred: balance_snapshot rollup cache (derived from journal,
+    %% never a source of truth).
+
+    %% Account
+    account ||--o{ user_account : is
+    account ||--o{ journal : affect
+    account:::finance {
+        uuid id PK
+        uuid account_type_id FK
+        text name
+        text display_name
+        text description
+    }
+
+    account_type ||--o{ account : categorize
+    account_type:::finance {
+        uuid id PK
+        text name
+        text display_name
+        text description
+    }
+
+    %% Transaction
+    user ||--o{ transaction : own
+    transaction ||--o{ journal : contain
+    transaction:::finance {
+        uuid id PK
+        uuid transaction_type_id FK
+        uuid currency_id FK "(Home currency)"
+        uuid user_id FK "(Books owner)"
+        uuid contract_id FK "(Optional; business boundary link)"
+        uuid contact_id FK "(Optional; counterparty)"
+        uuid reverse_transaction_id FK
+        text description
+        timestamptz created
+        timestamptz completed
+        %% money original_cost
+        %% money tax
+        %% money adjustment
+        %% money discount
+        %% enum tax_expense
+    }
+
+    %% Transaction Type
+    transaction_type ||--o{ transaction : categorize
+    transaction_type:::finance {
+        uuid id PK
+        text name
+        text display_name
+        text description
+    }
+
+    %% Chart of Account
+    %% Asset, Liability, Equity, Revenue, Expense, Other
+    %% Types are global/system; instances are per-user
+    chart_of_account |o--o{ chart_of_account : contain
+    user ||--o{ chart_of_account : own
+    chart_of_account ||--o{ journal : record
+    chart_of_account:::finance {
+        uuid id PK
+        uuid parent_id FK
+        uuid chart_of_account_type_id FK
+        uuid user_id FK "(Per-user instance)"
+        %% uuid transaction_id FK
+        text name
+        text display_name
+        text description
+        boolean active
+    }
+
+    %% Chart of Account Type
+    chart_of_account_type ||--o{ chart_of_account : categorize
+    chart_of_account_type:::finance {
+        uuid id PK
+        text name
+        text display_name
+        text description
+    }
+
+    %% Journal
+    %% Chronological listing of business events using accounting
+    %% debit-and-credit language
+    %% Ledger
+    %% Copy of journal's events, sorted by category or account
+    journal:::finance {
+        uuid id PK
+        uuid transaction_id FK "(Index)"
+        uuid chart_of_account_id FK "(Index)"
+        uuid account_id FK "(Index)"
+        uuid currency_id FK "(Line currency)"
+        numeric exchange_rate "(Nullable; line to home currency)"
+        money base_amount "(Nullable; amount in home currency)"
+        text description
+        enum type "(Index), [debit | credit]"
+        money amount "(Positive, check amount >= 0)"
+        timestamptz created
+    }
+
+    %% Budget
+    user ||--o{ budget : manages
+    budget ||--|{ budget_item : contain
+    budget:::finance {
+        uuid id PK
+        uuid user_id FK
+        uuid currency_id FK "(Nullable; defaults to home currency)"
+        text name
+        date period_start
+        date period_end
+        timestamptz created
+    }
+
+    %% Budget Item
+    budget_item:::finance {
+        uuid budget_id PK,FK
+        uuid chart_of_account_id PK,FK
+        money amount_limit
+    }
+
+    %% Currency
+    currency ||--|{ country_currency : has
+    currency ||--o{ journal : has
+    currency {
+        uuid id PK
+        text name
+        text display_name
+        text abbreviation
+        text symbol
+        char(3) iso_4217
+        text fractional_unit
+        text base "(Text flag, not numeric)"
+    }
+
+    country_currency {
+        uuid country_id PK,FK
+        uuid currency_id PK,FK
+    }
+    %% Deferred (not drawn)
+    %% - balance_snapshot: per account / chart_of_account / period
+    %%   rollup cache, derived from journal; add only if aggregation
+    %%   becomes slow.
+    %% - Custom `session` and `personal_access_token` tables:
+    %%   parallel to Better Auth; untouched for now.
+    %% - `property.key`: code declares a dual primary key (id + key);
+    %%   cleanup deferred.
+
+    classDef general fill:#009
+    classDef finance fill:#030
+    classDef business fill:#c60
+    classDef identity fill:#606

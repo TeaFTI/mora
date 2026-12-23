@@ -1,0 +1,944 @@
+---
+title: Geo Mora v2
+---
+
+erDiagram
+
+    %% Proposed model from the architecture review. Compare with
+    %% entity.mermaid (v1). Nothing here is implemented yet.
+
+    %% Conventions
+    %% - One PostgreSQL schema per module: auth, core, reference, party,
+    %%   document, ledger, contract, property. Dependencies point one way:
+    %%   property -> contract -> ledger -> party -> core -> auth.
+    %%   Any module may use reference and document.
+    %% - Every household-owned table carries household_id -> household.id,
+    %%   even when it could be joined, so row-level security can filter it.
+    %%   Lines to household are drawn only for top-level entities.
+    %% - Every household-owned table also has created_at, created_by,
+    %%   updated_at, updated_by (audit). Omitted below.
+    %% - Primary keys default to uuidv7() (PostgreSQL 18).
+    %% - Records referenced by postings, contracts or documents are archived,
+    %%   not deleted. Those foreign keys use ON DELETE RESTRICT.
+    %% - numeric means numeric(38,18) unless noted.
+
+    %% v1 -> v2
+    %% - profile -> person (subtype of party)
+    %% - contact -> party; contact.company -> person.company
+    %% - email, telephone_number -> owned by a party within a household
+    %% - profile_email, profile_telephone_number -> removed
+    %% - profile_address -> party_address
+    %% - user.username, password, salt -> Better Auth
+    %% - user.profile_id -> party.user_id
+    %% - session -> betterauth_session
+    %% - tenant, user_contract -> contract_party
+    %% - user_account -> book_member
+    %% - account + chart_of_account -> account (one tree)
+    %% - account_type -> account.subtype
+    %% - chart_of_account_type -> account.account_class
+    %% - account_transaction, account_transaction_role -> removed
+    %% - transaction_type -> transaction.source
+    %% - journal -> posting (signed quantity + value)
+    %% - currency -> stays as reference data; accounts hold a commodity
+    %% - contract_item.product_id -> contract_item_property
+
+    %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+    %% Auth (schema: auth), managed by Better Auth  %%
+    %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+    betterauth_user ||--o{ betterauth_session : has
+    betterauth_user ||--o{ betterauth_account : has
+    betterauth_user:::auth_module {
+        uuid id PK
+        text name
+        text email UK
+        boolean email_verified
+        text username UK
+        text display_username
+        text image
+        timestamptz created_at
+        timestamptz updated_at
+    }
+
+    betterauth_session:::auth_module {
+        uuid id PK
+        uuid user_id FK
+        text token UK
+        timestamptz expires_at
+        text ip_address
+        text user_agent
+    }
+
+    betterauth_account:::auth_module {
+        uuid id PK
+        uuid user_id FK
+        text account_id
+        text provider_id
+        text password "the only password hash"
+    }
+
+    betterauth_verification:::auth_module {
+        uuid id PK
+        text identifier
+        text value
+        timestamptz expires_at
+    }
+
+    %%%%%%%%%%%%%%%%%%%%%%%%
+    %% Core (schema: core) %%
+    %%%%%%%%%%%%%%%%%%%%%%%%
+
+    %% User
+    %% Thin domain row; identity lives in Better Auth
+    betterauth_user ||--|| user : is
+    user ||--o{ household_member : joins
+    user:::core_module {
+        uuid id PK,FK "= betterauth_user.id, ON DELETE CASCADE"
+        timestamptz created_at
+    }
+
+    %% Household
+    %% Tenant; the isolation unit for a future SaaS
+    household ||--|{ household_member : has
+    household ||--o{ household_invitation : sends
+    currency ||--o{ household : "reports in"
+    household:::core_module {
+        uuid id PK
+        text name
+        text display_name
+        uuid reporting_currency_id FK "household net worth"
+        timestamptz archived_at
+    }
+
+    household_member:::core_module {
+        uuid household_id PK,FK
+        uuid user_id PK,FK
+        enum role "owner | admin | member | viewer"
+    }
+
+    %% Household Invitation
+    %% Registration is invite-only after the first user
+    user ||--o{ household_invitation : invites
+    household_invitation:::core_module {
+        uuid id PK
+        uuid household_id FK
+        text email
+        enum role "owner | admin | member | viewer"
+        text token_hash
+        uuid invited_by FK
+        timestamptz expires_at
+        timestamptz accepted_at
+    }
+
+    %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+    %% Reference (schema: reference), global, seeded (ISO) %%
+    %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+    %% Country
+    country ||--o{ division : contains
+    country ||--o{ country_currency : use
+    country:::reference_module {
+        uuid id PK
+        text name UK
+        text display_name
+        text official_state_name
+        char(2) iso_3166_1_alpha_2 UK
+        char(3) iso_3166_1_alpha_3 UK
+        char(3) iso_3166_1_numeric UK
+    }
+
+    %% Division
+    division ||--o{ city : contains
+    division:::reference_module {
+        uuid id PK
+        uuid country_id FK
+        text name
+        text display_name
+        text iso_3166_2
+    }
+
+    %% City
+    %% Optional link from an address; city text is free-form
+    city:::reference_module {
+        uuid id PK
+        uuid division_id FK
+        text name
+        text display_name
+    }
+
+    %% Currency
+    currency ||--|{ country_currency : has
+    currency:::reference_module {
+        uuid id PK
+        text name
+        text display_name
+        text abbreviation
+        text symbol
+        char(3) iso_4217 UK
+        text fractional_unit
+        text base
+    }
+
+    country_currency:::reference_module {
+        uuid country_id PK,FK
+        uuid currency_id PK,FK
+    }
+
+    %%%%%%%%%%%%%%%%%%%%%%%%%%
+    %% Party (schema: party) %%
+    %%%%%%%%%%%%%%%%%%%%%%%%%%
+
+    %% Party
+    %% Any person or organization: members, tenants, payees, banks, LLCs
+    household ||--o{ party : owns
+    user |o--o{ party : "represented by"
+    party ||--o| person : "is a"
+    party ||--o| organization : "is a"
+    party:::party_module {
+        uuid id PK
+        uuid household_id FK
+        enum kind "person | organization"
+        uuid user_id FK "optional; UNIQUE (household_id, user_id)"
+        text display_name
+        text note
+        timestamptz archived_at
+    }
+
+    %% Person (was profile)
+    person:::party_module {
+        uuid party_id PK,FK
+        text prefix
+        text first_name
+        text middle_name
+        text last_name
+        text suffix
+        text phonetic_first_name
+        text phonetic_middle_name
+        text phonetic_last_name
+        text nickname
+        text company "was contact.company"
+    }
+
+    %% Organization
+    organization:::party_module {
+        uuid party_id PK,FK
+        text legal_name
+        enum organization_kind "company | llc | partnership | trust | bank | government | nonprofit | other"
+        bytea tax_id_ciphertext "EIN, encrypted by the app, optional"
+    }
+
+    %% Address
+    household ||--o{ address : owns
+    country ||--o{ address : locates
+    division |o--o{ address : locates
+    city |o--o{ address : locates
+    address:::party_module {
+        uuid id PK
+        uuid household_id FK
+        uuid country_id FK
+        uuid division_id FK "optional"
+        uuid city_id FK "optional"
+        text locality "free-text city or town"
+        text street
+        text premise
+        text postal_code "optional"
+        numeric latitude "numeric(9,6), optional"
+        numeric longitude "numeric(9,6), optional"
+    }
+
+    party ||--o{ party_address : has
+    address ||--o{ party_address : is
+    party_address:::party_module {
+        uuid party_id PK,FK
+        uuid address_id PK,FK
+        uuid household_id FK
+        enum purpose "home | mailing | billing | work | other"
+        boolean is_primary
+        date valid_from
+        date valid_to
+    }
+
+    %% Email
+    party ||--o{ email : has
+    email:::party_module {
+        uuid id PK
+        uuid household_id FK
+        uuid party_id FK
+        text email "UNIQUE (party_id, email)"
+        enum purpose "personal | work | other"
+        boolean is_primary
+    }
+
+    %% Telephone Number
+    party ||--o{ telephone_number : has
+    telephone_number:::party_module {
+        uuid id PK
+        uuid household_id FK
+        uuid party_id FK
+        text e164 "E.164, e.g. +15551234567"
+        enum purpose "mobile | home | work | fax | other"
+        boolean is_primary
+    }
+
+    party ||--o{ party_document : has
+    document ||--o{ party_document : attached
+    party_document:::party_module {
+        uuid party_id PK,FK
+        uuid document_id PK,FK
+        uuid household_id FK
+    }
+
+    %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+    %% Document (schema: document) %%
+    %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+    %% Document
+    %% File contents live in storage, not PostgreSQL
+    household ||--o{ document : stores
+    user ||--o{ document : uploads
+    document:::document_module {
+        uuid id PK
+        uuid household_id FK
+        text storage_key "local volume now, S3-compatible later"
+        text file_name
+        text mime_type
+        bigint size_bytes
+        char(64) sha256 "UNIQUE (household_id, sha256)"
+        uuid uploaded_by FK
+        timestamptz uploaded_at
+        timestamptz archived_at
+    }
+
+    %%%%%%%%%%%%%%%%%%%%%%%%%%%%
+    %% Ledger (schema: ledger) %%
+    %%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+    %% Book
+    %% An accounting entity: Joint, Alice (private), Maple St LLC.
+    %% Lives in ledger (not core) so entity_party_id doesn't create a
+    %% core <-> party cycle.
+    household ||--o{ book : has
+    party |o--o{ book : "entity owner"
+    commodity ||--o{ book : "base currency"
+    book ||--o{ book_member : grants
+    user ||--o{ book_member : "member of"
+    book:::ledger_module {
+        uuid id PK
+        uuid household_id FK
+        uuid entity_party_id FK "organization that owns this book; empty for personal or joint"
+        text name
+        text display_name
+        uuid base_commodity_id FK "fiat"
+        text timezone "IANA; defines today and accounting dates"
+        smallint fiscal_year_start_month
+        date locked_through "no edits on or before this date"
+        timestamptz archived_at
+    }
+
+    book_member:::ledger_module {
+        uuid book_id PK,FK
+        uuid user_id PK,FK
+        uuid household_id FK
+        enum role "owner | editor | viewer"
+    }
+
+    %% Commodity
+    %% What an account holds: fiat currency, security, crypto
+    currency |o--o{ commodity : "fiat code"
+    household |o--o{ commodity : custom
+    commodity ||--o{ price : priced
+    commodity ||--o{ price : "quoted in"
+    commodity:::ledger_module {
+        uuid id PK
+        uuid household_id FK "empty = global (ISO fiat, public securities)"
+        enum kind "fiat | security | crypto | other"
+        uuid currency_id FK "fiat only"
+        text code "ISO 4217 code or ticker"
+        text name
+        text identifier "ISIN or CUSIP, optional"
+        smallint fraction_digits "rounding precision"
+    }
+
+    %% Price
+    price:::ledger_module {
+        uuid id PK
+        uuid household_id FK "empty = global"
+        uuid commodity_id FK
+        uuid quote_commodity_id FK
+        date date
+        numeric price
+        enum source "manual | import | ecb | transaction"
+    }
+
+    %% Account
+    %% One tree; replaces account + chart_of_account.
+    %% Normal balance comes from account_class, flipped by is_contra.
+    book ||--o{ account : contains
+    account |o--o{ account : parent
+    commodity ||--o{ account : holds
+    book |o--o{ account : "investment in"
+    account ||--o| account_detail : details
+    party |o--o{ account_detail : institution
+    account:::ledger_module {
+        uuid id PK
+        uuid household_id FK
+        uuid book_id FK
+        uuid parent_id FK "child must share the parent's class"
+        uuid commodity_id FK
+        enum account_class "asset | liability | equity | income | expense"
+        boolean is_contra "e.g. accumulated depreciation"
+        boolean is_placeholder "groups only; cannot receive postings"
+        enum subtype "checking | savings | credit_card | loan | brokerage | cash | real_estate | other"
+        text name
+        text display_name
+        text description
+        uuid entity_book_id FK "look-through investment in another book"
+        numeric entity_share "percent of entity_book, numeric(7,4)"
+        date opened_on
+        date closed_on
+    }
+
+    %% Account Detail
+    %% Optional institution details for bank, card, loan, brokerage accounts
+    account_detail:::ledger_module {
+        uuid account_id PK,FK
+        uuid household_id FK
+        uuid institution_party_id FK "bank or broker"
+        text account_number_last4 "never the full number"
+        enum cost_basis_method "fifo | specific | average (investments)"
+    }
+
+    %% Transaction
+    %% Machine-made transactions are unique by (book_id, source, source_ref)
+    book ||--o{ transaction : records
+    commodity ||--o{ transaction : "transaction currency"
+    party |o--o{ transaction : payee
+    transaction |o--o| transaction : "reversal of"
+    transfer_link |o--|{ transaction : pairs
+    schedule |o--o{ transaction : generates
+    import_batch |o--o{ transaction : imports
+    transaction ||--|{ posting : "split into"
+    transaction:::ledger_module {
+        uuid id PK
+        uuid household_id FK
+        uuid book_id FK
+        date date "accounting date in the book's timezone"
+        uuid currency_commodity_id FK "fiat"
+        text description
+        uuid payee_party_id FK
+        enum status "draft | posted | void"
+        enum source "manual | import | schedule | contract | property | system"
+        text source_ref "UNIQUE (book_id, source, source_ref)"
+        uuid reversal_of_id FK
+        uuid transfer_link_id FK "transfer between books"
+        uuid schedule_id FK
+        uuid import_batch_id FK
+    }
+
+    %% Transfer Link
+    %% Pairs the two transactions of a transfer between books
+    transfer_link:::ledger_module {
+        uuid id PK
+        uuid household_id FK
+        text description
+    }
+
+    %% Posting (was journal)
+    %% Constraint trigger at commit: at least 2 postings per transaction,
+    %% and the values sum to zero. Locked once reconciled or on or before
+    %% book.locked_through; after that, corrections are reversals.
+    account ||--o{ posting : "posted to"
+    reconciliation |o--o{ posting : clears
+    posting:::ledger_module {
+        uuid id PK
+        uuid household_id FK
+        uuid transaction_id FK "(Index), ON DELETE CASCADE"
+        uuid account_id FK "(Index)"
+        numeric quantity "signed: debit +, credit -; account's commodity"
+        numeric value "signed; transaction currency"
+        text memo
+        enum cleared_state "uncleared | cleared | reconciled"
+        uuid reconciliation_id FK
+        text external_id "UNIQUE (account_id, external_id)"
+    }
+
+    %% Reconciliation
+    account ||--o{ reconciliation : reconciles
+    document |o--o{ reconciliation : statement
+    reconciliation:::ledger_module {
+        uuid id PK
+        uuid household_id FK
+        uuid account_id FK
+        date statement_date
+        numeric statement_balance
+        uuid document_id FK "statement file"
+        timestamptz completed_at
+    }
+
+    %% Transaction History
+    %% Written by trigger; survives deletes, so no foreign key
+    transaction ||..o{ transaction_history : "audited by"
+    user ||--o{ transaction_history : actor
+    transaction_history:::ledger_module {
+        uuid id PK
+        uuid household_id FK
+        uuid transaction_id "no FK"
+        enum action "insert | update | delete"
+        jsonb before
+        jsonb after
+        uuid actor_user_id FK
+        timestamptz at
+    }
+
+    transaction ||--o{ transaction_document : has
+    document ||--o{ transaction_document : attached
+    transaction_document:::ledger_module {
+        uuid transaction_id PK,FK
+        uuid document_id PK,FK
+        uuid household_id FK
+    }
+
+    %% Tag
+    %% Household-level label on postings, e.g. one value per property.
+    %% Reports group by it (profit and loss per property).
+    household ||--o{ tag : defines
+    tag ||--o{ tag_value : has
+    tag ||--o{ posting_tag : scopes
+    tag_value ||--o{ posting_tag : applied
+    posting ||--o{ posting_tag : tagged
+    tag:::ledger_module {
+        uuid id PK
+        uuid household_id FK
+        text name "e.g. Property, Trip"
+        text display_name
+        timestamptz archived_at
+    }
+
+    tag_value:::ledger_module {
+        uuid id PK
+        uuid household_id FK
+        uuid tag_id FK
+        text name
+        text display_name
+        timestamptz archived_at
+    }
+
+    posting_tag:::ledger_module {
+        uuid posting_id PK,FK
+        uuid tag_id PK,FK "one value per tag per posting"
+        uuid tag_value_id FK
+        uuid household_id FK
+    }
+
+    %% Lot
+    %% Investment cost basis; realized gains post to Income:Capital Gains
+    account ||--o{ lot : holds
+    posting ||--o| lot : "acquired by"
+    lot ||--o{ lot_disposal : "disposed by"
+    posting ||--o{ lot_disposal : "sold by"
+    lot:::ledger_module {
+        uuid id PK
+        uuid household_id FK
+        uuid account_id FK
+        uuid acquisition_posting_id FK
+        date acquired_on
+        numeric quantity
+        numeric cost "book currency"
+        date closed_on
+    }
+
+    lot_disposal:::ledger_module {
+        uuid id PK
+        uuid household_id FK
+        uuid lot_id FK
+        uuid disposal_posting_id FK
+        date disposed_on
+        numeric quantity
+        numeric cost
+        numeric proceeds
+        enum term "short | long"
+    }
+
+    %% Budget
+    %% Planned amounts per account per month; never writes postings
+    book ||--o{ budget : plans
+    commodity ||--o{ budget : "denominated in"
+    budget ||--o{ budget_line : has
+    account ||--o{ budget_line : budgets
+    budget:::ledger_module {
+        uuid id PK
+        uuid household_id FK
+        uuid book_id FK
+        text name
+        uuid currency_commodity_id FK
+        timestamptz archived_at
+    }
+
+    budget_line:::ledger_module {
+        uuid id PK
+        uuid household_id FK
+        uuid budget_id FK
+        uuid account_id FK "includes sub-accounts"
+        date period_month "first day of the month"
+        numeric amount
+        boolean rollover
+    }
+
+    %% Schedule
+    %% Recurring transactions; source_ref = occurrence date keeps them unique
+    book ||--o{ schedule : schedules
+    commodity ||--o{ schedule : "denominated in"
+    party |o--o{ schedule : payee
+    schedule ||--o{ schedule_posting : template
+    account ||--o{ schedule_posting : "posts to"
+    schedule:::ledger_module {
+        uuid id PK
+        uuid household_id FK
+        uuid book_id FK
+        text name
+        text rrule "RFC 5545 recurrence rule"
+        enum mode "auto_post | draft | remind"
+        text calculator "template | loan_amortization | ..."
+        smallint lead_days "generate this many days ahead"
+        date next_date
+        date end_date
+        uuid currency_commodity_id FK
+        uuid payee_party_id FK
+        text description
+        timestamptz archived_at
+    }
+
+    schedule_posting:::ledger_module {
+        uuid id PK
+        uuid household_id FK
+        uuid schedule_id FK
+        uuid account_id FK
+        numeric quantity "empty when the calculator computes it"
+        numeric value "empty when the calculator computes it"
+        text memo
+    }
+
+    %% Import Profile
+    %% Column mapping per institution
+    party |o--o{ import_profile : institution
+    import_profile:::ledger_module {
+        uuid id PK
+        uuid household_id FK
+        uuid institution_party_id FK
+        text name
+        enum format "ofx | qfx | csv"
+        jsonb mapping
+    }
+
+    %% Import Batch
+    %% Staged rows are matched, then land as draft transactions
+    import_profile |o--o{ import_batch : parses
+    account ||--o{ import_batch : "imports into"
+    document ||--o| import_batch : file
+    import_batch ||--o{ import_row : contains
+    posting |o--o{ import_row : "matched to"
+    transaction |o--o{ import_row : creates
+    import_batch:::ledger_module {
+        uuid id PK
+        uuid household_id FK
+        uuid account_id FK
+        uuid import_profile_id FK
+        uuid document_id FK "uploaded file"
+        char(64) file_sha256 "UNIQUE (account_id, file_sha256)"
+        enum status "staged | reviewing | completed | failed"
+        timestamptz imported_at
+    }
+
+    import_row:::ledger_module {
+        uuid id PK
+        uuid household_id FK
+        uuid import_batch_id FK
+        jsonb raw
+        text external_id
+        date date
+        numeric amount
+        text payee_text
+        enum status "new | matched | duplicate | ignored | posted"
+        uuid matched_posting_id FK
+        uuid transaction_id FK "draft created"
+    }
+
+    %% Import Rule
+    book ||--o{ import_rule : applies
+    party |o--o{ import_rule : "sets payee"
+    account |o--o{ import_rule : "sets account"
+    import_rule:::ledger_module {
+        uuid id PK
+        uuid household_id FK
+        uuid book_id FK
+        integer priority
+        jsonb match "payee, description, amount patterns"
+        uuid set_payee_party_id FK
+        uuid set_account_id FK
+        jsonb set_tags "tag_value ids"
+        timestamptz archived_at
+    }
+
+    %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+    %% Contract (schema: contract) %%
+    %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+    %% Contract
+    %% v1 columns kept as they are; additions marked "added"
+    household ||--o{ contract : owns
+    book ||--o{ contract : "posts to"
+    contract_status ||--o{ contract : categorize
+    contract |o--o{ contract : "renewal of"
+    contract ||--|{ contract_party : between
+    party ||--o{ contract_party : "party to"
+    contract ||--|{ contract_item : cover
+    contract:::contract_module {
+        uuid id PK
+        uuid contract_status_id FK
+        text name
+        text display_name
+        timestamptz activate_date
+        timestamptz start_date
+        timestamptz end_date
+        uuid household_id FK "added"
+        uuid book_id FK "added"
+        enum kind "added: lease | loan | insurance | subscription | service | other"
+        uuid renewal_of_id FK "added"
+        timestamptz archived_at "added"
+    }
+
+    %% Contract Status (unchanged)
+    contract_status:::contract_module {
+        uuid id PK
+        text name UK
+        text display_name
+        text description
+    }
+
+    %% Contract Party (added; replaces tenant and user_contract)
+    %% Tenants, lenders and insurers are parties, not users
+    contract_party:::contract_module {
+        uuid contract_id PK,FK
+        uuid party_id PK,FK
+        enum role PK "lessor | lessee | occupant | borrower | lender | insurer | insured | guarantor | provider | customer | other"
+        uuid household_id FK
+    }
+
+    %% Contract Item
+    %% v1 columns kept; text types fixed; product_id moved to
+    %% property.contract_item_property
+    contract_item |o--o{ contract_item : contain
+    contract_item:::contract_module {
+        uuid id PK
+        uuid parent_id FK
+        uuid contract_id FK
+        text name "fixed: was uuid"
+        text display_name "fixed: was uuid"
+        text description "fixed: was uuid"
+        timestamptz start_date
+        timestamptz end_date
+        uuid household_id FK "added"
+    }
+
+    %% Contract Charge (added)
+    %% Money terms: rent, fees, deposits, premiums, loan payments
+    contract ||--o{ contract_charge : charges
+    contract_item |o--o{ contract_charge : "for item"
+    commodity ||--o{ contract_charge : "denominated in"
+    account ||--o{ contract_charge : "posts to"
+    schedule |o--o| contract_charge : drives
+    contract_charge:::contract_module {
+        uuid id PK
+        uuid household_id FK
+        uuid contract_id FK
+        uuid contract_item_id FK "optional"
+        enum kind "rent | fee | deposit | premium | payment | other"
+        numeric amount
+        uuid commodity_id FK
+        text rrule "recurrence"
+        date effective_from
+        date effective_to
+        uuid account_id FK
+        uuid schedule_id FK "optional; calculated payments such as a mortgage"
+    }
+
+    %% Contract Obligation (added)
+    %% What is owed. Cash basis: the ledger records only actual payments,
+    %% matched here. Balance due = obligations - matched payments.
+    contract_charge ||--o{ contract_obligation : "falls due as"
+    contract_obligation ||--o{ obligation_payment : "paid by"
+    posting ||--o{ obligation_payment : pays
+    contract_obligation:::contract_module {
+        uuid id PK
+        uuid household_id FK
+        uuid contract_charge_id FK
+        date due_date "UNIQUE (contract_charge_id, due_date)"
+        numeric amount
+        enum status "open | partially_paid | paid | waived"
+    }
+
+    obligation_payment:::contract_module {
+        uuid contract_obligation_id PK,FK
+        uuid posting_id PK,FK
+        uuid household_id FK
+        numeric amount
+    }
+
+    %% Loan Terms (added, extension for kind = loan)
+    contract ||--o| loan_terms : extends
+    account ||--o{ loan_terms : "liability, interest, escrow"
+    loan_terms:::contract_module {
+        uuid contract_id PK,FK
+        uuid household_id FK
+        numeric principal
+        numeric annual_rate "numeric(9,6)"
+        smallint term_months
+        date first_payment_date
+        numeric payment_amount
+        numeric escrow_amount
+        uuid liability_account_id FK
+        uuid interest_account_id FK
+        uuid escrow_account_id FK
+    }
+
+    %% Insurance Terms (added, extension for kind = insurance)
+    contract ||--o| insurance_terms : extends
+    insurance_terms:::contract_module {
+        uuid contract_id PK,FK
+        uuid household_id FK
+        text policy_number
+        numeric coverage_amount
+        numeric deductible
+    }
+
+    contract ||--o{ contract_document : has
+    document ||--o{ contract_document : attached
+    contract_document:::contract_module {
+        uuid contract_id PK,FK
+        uuid document_id PK,FK
+        uuid household_id FK
+    }
+
+    %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+    %% Property (schema: property) %%
+    %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+    %% Property
+    %% v1 columns kept as they are; fixes and additions marked.
+    %% Deferred: units, use history, yearly assessor records.
+    household ||--o{ property : owns
+    address |o--o{ property : "located at"
+    tag_value |o--o| property : tags
+    property:::property_module {
+        uuid id PK
+        text key "fixed: no longer a second PK; UNIQUE (household_id, key)"
+        uuid address_id FK
+        text parcel_number_local
+        text parcel_number_state
+        text parcel_number_property_id
+        text taxing_district_code
+        text taxing_district_description
+        smallint section
+        smallint township
+        smallint range
+        text subdivision_name
+        smallint subdivision_section
+        numeric deeded_acres "fixed: numeric(12,4), was smallint"
+        text political_township
+        smallint lot_number
+        text state_tax_district
+        text lot
+        text block
+        uuid household_id FK "added"
+        uuid tag_value_id FK "added: this property's tag value"
+        date disposed_on "added"
+    }
+
+    %% Property Ownership (added)
+    %% Trigger: shares add up to 100% on any date
+    property ||--|{ property_ownership : "owned via"
+    party ||--o{ property_ownership : owns
+    property_ownership:::property_module {
+        uuid id PK
+        uuid household_id FK
+        uuid property_id FK
+        uuid party_id FK "person or organization (LLC)"
+        numeric share "percent, numeric(7,4)"
+        enum form "sole | joint_tenancy | tenancy_in_common | community_property | entity"
+        date valid_from
+        date valid_to
+    }
+
+    %% Property Account (added)
+    %% The ledger holds the money; property only points at its accounts.
+    %% Cost basis = land + building + improvement balances.
+    property ||--o{ property_account : links
+    account ||--o{ property_account : "plays role"
+    property_account:::property_module {
+        uuid id PK
+        uuid household_id FK
+        uuid property_id FK
+        enum role "land | building | improvement | accumulated_depreciation | mortgage | deposits_held"
+        uuid account_id FK
+    }
+
+    %% Contract Item Property (added; replaces contract_item.product_id)
+    %% Owned by property so the contract module never depends on property
+    property ||--o{ contract_item_property : "covered by"
+    contract_item ||--o{ contract_item_property : covers
+    contract_item_property:::property_module {
+        uuid contract_item_id PK,FK
+        uuid property_id PK,FK
+        uuid household_id FK
+    }
+
+    %% Depreciation Schedule (added)
+    %% Posts through the ledger API with source = property
+    property ||--o{ depreciation_schedule : depreciates
+    account ||--o{ depreciation_schedule : "asset, contra, expense"
+    depreciation_schedule:::property_module {
+        uuid id PK
+        uuid household_id FK
+        uuid property_id FK
+        uuid asset_account_id FK "building or improvement"
+        uuid accumulated_account_id FK "contra"
+        uuid expense_account_id FK
+        enum method "straight_line | macrs"
+        numeric recovery_years "numeric(5,2), e.g. 27.5"
+        enum convention "mid_month | full_month"
+        date placed_in_service_on
+        numeric basis "depreciable basis"
+        date end_on
+    }
+
+    %% Property Valuation (added)
+    %% Appraisals and estimates, kept outside the ledger
+    property ||--o{ property_valuation : "valued at"
+    commodity ||--o{ property_valuation : "denominated in"
+    property_valuation:::property_module {
+        uuid id PK
+        uuid household_id FK
+        uuid property_id FK
+        date valued_on
+        numeric amount
+        uuid commodity_id FK
+        enum source "appraisal | estimate | assessment | sale"
+        text note
+    }
+
+    property ||--o{ property_document : has
+    document ||--o{ property_document : attached
+    property_document:::property_module {
+        uuid property_id PK,FK
+        uuid document_id PK,FK
+        uuid household_id FK
+    }
+
+    classDef auth_module fill:#555,color:#fff
+    classDef core_module fill:#009,color:#fff
+    classDef reference_module fill:#066,color:#fff
+    classDef party_module fill:#306,color:#fff
+    classDef document_module fill:#633,color:#fff
+    classDef ledger_module fill:#030,color:#fff
+    classDef contract_module fill:#960,color:#fff
+    classDef property_module fill:#c60,color:#fff
